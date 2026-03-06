@@ -157,6 +157,36 @@ class CrossPromptAttention(nn.Module):
         return q_proj
 
 
+class CrossPromptAttention1(nn.Module):
+    def __init__(self, hidden_size, encoder_hidden_size, num_attention_heads):
+        super().__init__()
+        self.attn = nn.MultiheadAttention(embed_dim=hidden_size, num_heads=num_attention_heads)
+        # 源码注释硬规则1：hidden_size = Q的最后一维维度；encoder_hidden_size = K/V的最后一维维度
+        self.linear_q = nn.Linear(hidden_size, hidden_size)   # Q仅做同维度投影
+        self.linear_k = nn.Linear(encoder_hidden_size, hidden_size) # K从[enc_dim]→[hidden_size]
+        self.linear_v = nn.Linear(encoder_hidden_size, hidden_size) # V从[enc_dim]→[hidden_size]
+        # 其余层：均为hidden_size同维度操作，不改变维度
+        self.ln_1 = nn.LayerNorm(hidden_size)
+        self.ffn = nn.Sequential(OrderedDict([
+            ("c_fc", nn.Linear(hidden_size, hidden_size * 4)),
+            ("gelu", QuickGELU()),
+            ("c_proj", nn.Linear(hidden_size * 4, hidden_size))
+        ]))
+        self.ln_2 = nn.LayerNorm(hidden_size)
+
+    def forward(self, q, k, v):
+        # 硬规则2：输入形状要求：q/k/v均为「2D张量 [N, D]」（N为任意序列长度，D为上述维度）
+        # 硬规则3：投影后规则：q_proj/k_proj/v_proj最后一维均为hidden_size，形状仍为2D [N, hidden_size]
+        # 硬规则4：输出规则：输出形状 = 输入q的形状，完全一致 [N, hidden_size]
+        q_proj = self.linear_q(q)  # [Nq, hidden_size] → [Nq, hidden_size]
+        k_proj = self.linear_k(k)  # [Nk, enc_dim]     → [Nk, hidden_size]
+        v_proj = self.linear_v(v)  # [Nv, enc_dim]     → [Nv, hidden_size]
+        # 原生MultiheadAttention自动处理2D→3D [seq_len, batch=1, embed_dim]，无需手动扩维
+        attn_out = self.attn(self.ln_1(q_proj), self.ln_1(k_proj), self.ln_1(v_proj), need_weights=False)[0]
+        q_proj = q_proj + attn_out  # 残差：维度不变
+        q_proj = q_proj + self.ffn(self.ln_2(q_proj)) # FFN：同维度操作，维度不变
+        return q_proj  # 输出[ Nq, hidden_size ] = 输入q的形状
+
 class CrossModalPromptLearner(nn.Module):
     def __init__(self, cfg, classnames, clip_model):
         super().__init__()
@@ -346,6 +376,255 @@ class CrossModalPromptLearner(nn.Module):
         return text_input, self.cross_prompts_visual[0], cross_prompts_text_deeper, cross_prompts_visual_deeper
 
 
+class CrossModalPromptLearner1(nn.Module):
+    def __init__(self, cfg, classnames, clip_model):
+        super().__init__()
+        n_cls = len(classnames)
+        # 保留HiCroPL原有断言/基础参数（一字未改）
+        assert cfg.TRAINER.HICROPL.PROMPT_DEPTH >= 1, "In Independent VL prompting, Language prompt depth should be >=1"
+        n_ctx = cfg.TRAINER.HICROPL.N_CTX
+        ctx_init = cfg.TRAINER.HICROPL.CTX_INIT
+        dtype = clip_model.dtype
+        ctx_dim = clip_model.ln_final.weight.shape[0]  # 512
+        v_dim = 768  # 视觉维度，和HiCroPL一致
+        clip_imsize = clip_model.visual.input_resolution
+        cfg_imsize = cfg.INPUT.SIZE[0]
+        self.cross_prompts_depth = cfg.TRAINER.HICROPL.PROMPT_DEPTH  # 12
+        self.cross_layer = cfg.TRAINER.HICROPL.CROSS_LAYER  # 6，分层模态转换核心，完全保留
+        assert cfg_imsize == clip_imsize, f"cfg_imsize ({cfg_imsize}) must equal to clip_imsize ({clip_imsize})"
+        self.dtype = dtype
+        self.device = clip_model.device if hasattr(clip_model, 'device') else torch.device('cuda')
+
+        ###########################################################
+        # 保留HiCroPL：12层文本可学习Prompt初始化（一字未改）
+        ###########################################################
+        if ctx_init and (n_ctx) <= 4:
+            ctx_init = ctx_init.replace("_", " ")
+            prompt = clip.tokenize(ctx_init)
+            with torch.no_grad():
+                embedding = clip_model.token_embedding(prompt).type(dtype)
+            ctx_vectors = embedding[0, 1: 1 + n_ctx, :]
+            prompt_prefix = ctx_init
+        else:
+            ctx_vectors = torch.empty(n_ctx, ctx_dim, dtype=dtype)
+            nn.init.normal_(ctx_vectors, std=0.02)
+            prompt_prefix = " ".join(["X"] * n_ctx)
+        print(f'Initial text context: "{prompt_prefix}"')
+        print(f"Number of HiCroPL context words (tokens): {n_ctx}")
+        self.ctx = nn.Parameter(ctx_vectors)
+        cross_prompts_text = nn.ParameterList(
+            [self.ctx] + [nn.Parameter(torch.empty(n_ctx, ctx_dim, dtype=dtype)) for _ in
+                          range(self.cross_prompts_depth - 1)])
+        for single_para in cross_prompts_text[1:]:
+            nn.init.normal_(single_para, std=0.02)
+        self.cross_prompts_text = cross_prompts_text
+
+        ###########################################################
+        # 保留HiCroPL：12层视觉可学习Prompt初始化（一字未改）
+        ###########################################################
+        visual_vectors = torch.empty(n_ctx, v_dim, dtype=dtype)
+        nn.init.normal_(visual_vectors, std=0.02)
+        cross_prompts_visual = nn.ParameterList([nn.Parameter(visual_vectors) for _ in range(self.cross_prompts_depth)])
+        self.cross_prompts_visual = cross_prompts_visual
+
+        ###########################################################
+        # 保留HiCroPL：跨模态Attention网络（一字未改）
+        ###########################################################
+        self.text2visual_net = CrossPromptAttention(hidden_size=v_dim, encoder_hidden_size=ctx_dim,
+                                                    num_attention_heads=8)
+        self.visual2text_net = CrossPromptAttention(hidden_size=ctx_dim, encoder_hidden_size=v_dim,
+                                                    num_attention_heads=8)
+        if cfg.TRAINER.HICROPL.PREC == "fp16":
+            self.text2visual_net.half()
+            self.visual2text_net.half()
+
+        ###########################################################
+        # 替换核心1：删除HiCroPL的【proxy_token+LKP压缩模块】
+        # 以下是原HiCroPL代码，直接删除，无需保留
+        ###########################################################
+        # attn_pooling_text = AttentionPooling(hidden_size=ctx_dim, num_attention_heads=8)
+        # self.attn_pooling_text_nets = _get_clones(attn_pooling_text, self.cross_layer)
+        # attn_pooling_visual = AttentionPooling(hidden_size=v_dim, num_attention_heads=8)
+        # self.attn_pooling_visual_nets = _get_clones(attn_pooling_visual, self.cross_prompts_depth - self.cross_layer)
+        # text_proxy_token = torch.randn(1, ctx_dim, dtype=dtype)
+        # self.text_proxy_token = nn.ParameterList([nn.Parameter(text_proxy_token) for _ in range(self.cross_layer)])
+        # visual_proxy_token = torch.randn(1, v_dim, dtype=dtype)
+        # self.visual_proxy_token = nn.ParameterList([nn.Parameter(visual_proxy_token) for _ in range(self.cross_layer, self.cross_prompts_depth)])
+        # if cfg.TRAINER.HICROPL.PREC == "fp16":
+        #     self.attn_pooling_text_nets, self.attn_pooling_visual_nets = self.attn_pooling_text_nets.half(), self.attn_pooling_visual_nets.half()
+
+        ###########################################################
+        # 替换核心2：新增MMRL的【全局rep_token+分层双模态投影】
+        # 严格对齐维度：rep_token初始化[1, rep_dim]，投影后[1, 512/768]，匹配原proxy_token
+        ###########################################################
+        self.n_rep_tokens = 1  # 固定1，匹配原proxy_token的[1,dim]
+        self.rep_dim = cfg.TRAINER.HICROPL.REP_DIM  # 建议设512/768，和模态维度一致
+        self.rep_layers_length = self.cross_prompts_depth  # 12，和HiCroPL的12层Prompt一一对应
+        # 初始化MMRL全局共享rep_token：[1, rep_dim] → 完全匹配原proxy_token的query维度
+        self.compound_rep_tokens = nn.Parameter(torch.empty(self.n_rep_tokens, self.rep_dim, dtype=dtype))
+        nn.init.normal_(self.compound_rep_tokens, std=0.02)
+        # 分层投影层：rep→文本（r2t）、rep→视觉（r2v），各12层（和HiCroPL12层对应）
+        single_layer_r2t = nn.Linear(self.rep_dim, ctx_dim, dtype=dtype)  # [rep_dim]→[512]
+        single_layer_r2v = nn.Linear(self.rep_dim, v_dim, dtype=dtype)  # [rep_dim]→[768]
+        self.compound_rep_r2tproj = _get_clones(single_layer_r2t, self.rep_layers_length)  # 12层r2t
+        self.compound_rep_r2vproj = _get_clones(single_layer_r2v, self.rep_layers_length)  # 12层r2v
+        # 投影层初始化（和MMRL一致）
+        for layer in self.compound_rep_r2tproj:
+            nn.init.normal_(layer.weight, std=0.02)
+            nn.init.constant_(layer.bias, 0.)
+        for layer in self.compound_rep_r2vproj:
+            nn.init.normal_(layer.weight, std=0.02)
+            nn.init.constant_(layer.bias, 0.)
+        # fp16适配（和HiCroPL一致）
+        if cfg.TRAINER.HICROPL.PREC == "fp16":
+            self.compound_rep_tokens = self.compound_rep_tokens.half()
+            for layer in self.compound_rep_r2tproj: layer.half()
+            for layer in self.compound_rep_r2vproj: layer.half()
+
+        ###########################################################
+        # 保留HiCroPL：蒸馏+Prompt构造（一字未改）
+        ###########################################################
+        clip_model_temp = load_clip_to_cpu(cfg, True).float().to(self.device)
+        clip_model_temp_image = load_clip_to_cpu_teacher(cfg, True)
+        with torch.no_grad():
+            self.ZS_image_encoder = clip_model_temp_image.visual
+        with open(f"gpt_file/{CoPrompt_dataset_name_mapping[cfg.DATASET.NAME]}_prompt.json") as f:
+            gpt3_prompt = json.load(f)
+        print("\nGetting textual features as CLIP's classifier.")
+        clip_weights = gpt_clip_classifier(classnames, gpt3_prompt, clip_model_temp, cfg.DATASET.NAME)
+        self.fixed_embeddings = clip_weights
+
+        classnames = [name.replace("_", " ") for name in classnames]
+        name_lens = [len(_tokenizer.encode(name)) for name in classnames]
+        prompts = [prompt_prefix + " " + name + "." for name in classnames]
+        tokenized_prompts = torch.cat([clip.tokenize(p) for p in prompts])
+        with torch.no_grad():
+            embedding = clip_model.token_embedding(tokenized_prompts).type(dtype)
+        self.register_buffer("token_prefix", embedding[:, :1, :])
+        self.register_buffer("token_suffix", embedding[:, 1 + n_ctx:, :])
+
+        self.n_cls = n_cls
+        self.n_ctx = n_ctx
+        self.tokenized_prompts = tokenized_prompts
+        self.name_lens = name_lens
+
+    ###########################################################
+    # 保留HiCroPL：construct_prompts（一字未改）
+    ###########################################################
+    def construct_prompts(self, ctx, prefix, suffix, label=None):
+        if label is not None:
+            prefix = prefix[label]
+            suffix = suffix[label]
+        prompts = torch.cat([prefix, ctx, suffix], dim=1)
+        return prompts
+
+    def forward(self):
+        # 保留HiCroPL：首层文本输入构造（一字未改）
+        ctx = self.cross_prompts_text[0]
+        if ctx.dim() == 2:
+            ctx = ctx.unsqueeze(0).expand(self.n_cls, -1, -1).to(self.device, self.dtype)
+        prefix = self.token_prefix.to(self.device, self.dtype)
+        suffix = self.token_suffix.to(self.device, self.dtype)
+        text_input = self.construct_prompts(ctx, prefix, suffix)
+
+        ###########################################################
+        # 替换步骤1：MMRL核心——全局rep_token分层投影，生成替代特征
+        # 输出：rep_text_list[0-11] → [1,512]*12层；rep_visual_list[0-11] → [1,768]*12层
+        # 完全匹配原proxy_token的[1,dim]维度，一一对应HiCroPL12层
+        ###########################################################
+        rep_text_list = []  # 存储12层投影后的文本维度rep特征 [1,512]
+        rep_visual_list = []  # 存储12层投影后的视觉维度rep特征 [1,768]
+        rep_token = self.compound_rep_tokens.to(self.device, self.dtype)  # [1, rep_dim]，全局共享
+        for idx in range(self.rep_layers_length):  # 遍历12层，和HiCroPL一一对应
+            rep_text = self.compound_rep_r2tproj[idx](rep_token)  # [1, rep_dim] → [1, 512]
+            rep_visual = self.compound_rep_r2vproj[idx](rep_token)  # [1, rep_dim] → [1, 768]
+            rep_text_list.append(rep_text)
+            rep_visual_list.append(rep_visual)
+        # for idx in range(self.rep_layers_length):  # 遍历12层
+        #     # 对n个rep-token分别投影，再取平均（核心：保留全局共享，增加语义维度）
+        #     rep_text_per_token = [self.compound_rep_r2tproj[idx](t.unsqueeze(0)) for t in rep_token]
+        #     rep_text = torch.mean(torch.cat(rep_text_per_token, dim=0), dim=0).unsqueeze(0)  # [1, 512]
+        #     rep_visual_per_token = [self.compound_rep_r2vproj[idx](t.unsqueeze(0)) for t in rep_token]
+        #     rep_visual = torch.mean(torch.cat(rep_visual_per_token, dim=0), dim=0).unsqueeze(0)  # [1, 768]
+        #     rep_text_list.append(rep_text)
+        #     rep_visual_list.append(rep_visual)
+
+        ###########################################################
+        # 保留HiCroPL：前6层 T→I 逻辑（仅替换LKP生成proxy的步骤，其余一字未改）
+        # 替换点：原LKP生成proxy_text_tokens → 现MMRL的rep_text_list[0-5]
+        ###########################################################
+        # -------- 替换：原LKP生成proxy_text_tokens（删除）→ 现直接取MMRL前6层rep_text --------
+        # proxy_text_tokens = []
+        # for i in range(self.cross_layer):
+        #     text_proxy_token = self.attn_pooling_text_nets[i](
+        #         token_query=self.text_proxy_token[i],  # [1, ctx_dim]
+        #         sequence_key=self.cross_prompts_text[i],  # [n_ctx, ctx_dim]
+        #         sequence_value=self.cross_prompts_text[i]  # [n_ctx, ctx_dim]
+        #     )
+        #     proxy_text_tokens.append(text_proxy_token)
+        proxy_text_tokens = rep_text_list[:self.cross_layer]  # 直接取MMRL前6层rep_text → [1,512]*6，完全替换原proxy_text_tokens
+
+        # -------- 以下HiCroPL原代码：完全复用，维度完全对齐 --------
+        proxy_text_prompts = torch.cat(proxy_text_tokens, dim=0)  # [6, 1, 512] → 和原HiCroPL一致
+        # 视觉Prompt拼接：HiCroPL原代码，一字未改
+        visual_prompts = torch.cat([self.cross_prompts_visual[i].unsqueeze(0) for i in range(self.cross_layer)],
+                                   dim=0)  # [6,4,768]
+        visual_prompts = visual_prompts.view(-1, visual_prompts.shape[-1])  # [6*4=24, 768] → 和原HiCroPL一致
+        proxy_text_prompts = proxy_text_prompts.view(-1, proxy_text_prompts.shape[-1])  # [6, 512] → 和原HiCroPL一致
+        # 跨模态Attention：HiCroPL原代码，一字未改（输入维度完全匹配）
+        updated_visual_prompts = self.text2visual_net(visual_prompts, proxy_text_prompts,
+                                                      proxy_text_prompts)  # [24, 768] → 和原HiCroPL一致
+        updated_visual_prompts = updated_visual_prompts.view(self.cross_layer, -1, updated_visual_prompts.shape[
+            -1])  # [6,4,768] → 和原HiCroPL一致
+        # Prompt更新：HiCroPL原代码，一字未改
+        for i in range(self.cross_layer):
+            self.cross_prompts_visual[i].data.copy_(updated_visual_prompts[i].data)
+
+        ###########################################################
+        # 保留HiCroPL：后6层 I→T 逻辑（仅替换LKP生成proxy的步骤，其余一字未改）
+        # 替换点：原LKP生成proxy_visual_tokens → 现MMRL的rep_visual_list[6-11]
+        ###########################################################
+        # -------- 保留HiCroPL：文本/视觉Prompt拼接，一字未改 --------
+        text_prompts = torch.cat(
+            [self.cross_prompts_text[i].unsqueeze(0) for i in range(self.cross_layer, self.cross_prompts_depth)],
+            dim=0)  # [6,4,512]
+        visual_prompts = torch.cat(
+            [self.cross_prompts_visual[i].unsqueeze(0) for i in range(self.cross_layer, self.cross_prompts_depth)],
+            dim=0)  # [6,4,768]
+
+        # -------- 替换：原LKP生成proxy_visual_tokens（删除）→ 现直接取MMRL后6层rep_visual --------
+        # proxy_visual_tokens = []
+        # for i in range(self.cross_layer, self.cross_prompts_depth):
+        #     visual_proxy_token = self.attn_pooling_visual_nets[i - self.cross_layer](
+        #         token_query=self.visual_proxy_token[i - self.cross_layer],  # [1, v_dim]
+        #         sequence_key=self.cross_prompts_visual[i],  # [n_ctx, v_dim]
+        #         sequence_value=self.cross_prompts_visual[i]  # [n_ctx, v_dim]
+        #     )
+        #     proxy_visual_tokens.append(visual_proxy_token)
+        proxy_visual_tokens = rep_visual_list[
+                              self.cross_layer:]  # 直接取MMRL后6层rep_visual → [1,768]*6，完全替换原proxy_visual_tokens
+
+        # -------- 以下HiCroPL原代码：完全复用，维度完全对齐 --------
+        proxy_visual_prompts = torch.cat(proxy_visual_tokens, dim=0)  # [6,1,768] → 和原HiCroPL一致
+        text_prompts = text_prompts.view(-1, text_prompts.shape[-1])  # [6*4=24,512] → 和原HiCroPL一致
+        proxy_visual_prompts = proxy_visual_prompts.view(-1, proxy_visual_prompts.shape[-1])  # [6,768] → 和原HiCroPL一致
+        # 跨模态Attention：HiCroPL原代码，一字未改（输入维度完全匹配）
+        updated_text_prompts = self.visual2text_net(text_prompts, proxy_visual_prompts,
+                                                    proxy_visual_prompts)  # [24,512] → 和原HiCroPL一致
+        updated_text_prompts = updated_text_prompts.view(self.cross_prompts_depth - self.cross_layer, -1,
+                                                         updated_text_prompts.shape[-1])  # [6,4,512] → 和原HiCroPL一致
+        # Prompt更新：HiCroPL原代码，一字未改
+        for i in range(self.cross_layer, self.cross_prompts_depth):
+            self.cross_prompts_text[i].data.copy_(updated_text_prompts[i - self.cross_layer].data)
+
+        ###########################################################
+        # 保留HiCroPL：最终返回逻辑（一字未改，向下完全兼容）
+        ###########################################################
+        cross_prompts_text_deeper = [self.cross_prompts_text[i] for i in range(1, len(self.cross_prompts_text))]
+        cross_prompts_visual_deeper = [self.cross_prompts_visual[i] for i in range(1, len(self.cross_prompts_visual))]
+        return text_input, self.cross_prompts_visual[0], cross_prompts_text_deeper, cross_prompts_visual_deeper
+
+
 class CustomCLIP(nn.Module):
     def __init__(self, cfg, classnames, clip_model):
         super().__init__()
@@ -429,6 +708,7 @@ class HiCroPL(TrainerX):
     def build_model(self):
         cfg = self.cfg
         classnames = self.dm.dataset.classnames
+        torch.cuda.set_device(1)
 
         print(f"Loading CLIP (backbone: {cfg.MODEL.BACKBONE.NAME})")
         clip_model = load_clip_to_cpu(cfg)
@@ -475,10 +755,10 @@ class HiCroPL(TrainerX):
 
         # Note that multi-gpu training could be slow because CLIP's size is
         # big, which slows down the copy operation in DataParallel
-        device_count = torch.cuda.device_count()
-        if device_count > 1:
-            print(f"Multiple GPUs detected (n_gpus={device_count}), use all of them!")
-            self.model = nn.DataParallel(self.model)
+        # device_count = torch.cuda.device_count()
+        # if device_count > 1:
+        #     print(f"Multiple GPUs detected (n_gpus={device_count}), use all of them!")
+        #     self.model = nn.DataParallel(self.model)
 
     def forward_backward(self, batch):
         image, label = self.parse_batch_train(batch)

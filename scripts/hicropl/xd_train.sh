@@ -2,7 +2,7 @@
 
 
 # custom config
-DATA="/path/to/dataset/folder"
+DATA="/mnt/mlc1/liujunyuan/dataset/"
 TRAINER=HiCroPL
 
 DATASET=$1
@@ -12,7 +12,7 @@ CFG=vit_b16_c2_ep5_batch32_2ctx_cross_datasets
 SHOTS=16
 
 
-DIR=output/${DATASET}/${TRAINER}/${CFG}_${SHOTS}shots/seed${SEED}
+DIR=/mnt/mlc1/zhangtao/output5/${DATASET}/${TRAINER}/${CFG}_${SHOTS}shots/seed${SEED}
 if [ -d "$DIR" ]; then
     echo "Results are available in ${DIR}."
 else

@@ -29,6 +29,7 @@ import trainers.maple
 import trainers.independentVL
 import trainers.promptsrc
 import trainers.hicropl
+from trainers.constants import get_dataset_specified_config
 
 def print_args(args, cfg):
     print("***************")
@@ -143,6 +144,8 @@ def extend_cfg(cfg):
     cfg.TRAINER.HICROPL.PROMPT_DEPTH = 9  # Max 12, minimum 0, for 1 it will act as shallow HICROPL (J=1)
     cfg.TRAINER.HICROPL.TEACHER_NAME = "ViT-L/14"
     cfg.TRAINER.HICROPL.LAMBD = 10.
+    cfg.TRAINER.HICROPL.N_REP_TOKENS = 4
+    cfg.TRAINER.HICROPL.REP_DIM = 512
     cfg.DATASET.SUBSAMPLE_CLASSES = "all"  # all, base or new
 
 
@@ -163,6 +166,9 @@ def setup_cfg(args):
 
     # 4. From optional input arguments
     cfg.merge_from_list(args.opts)
+
+    # 5. Override dataset specific config
+    # cfg.merge_from_list(get_dataset_specified_config(cfg.DATASET.NAME))
 
     cfg.freeze()
 

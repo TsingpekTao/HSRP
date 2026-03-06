@@ -3,7 +3,7 @@
 #cd ../..
 
 # custom config
-DATA="/path/to/dataset/folder"
+DATA="/mnt/mlc1/liujunyuan/dataset/"
 TRAINER=HiCroPL
 
 DATASET=$1
@@ -11,9 +11,13 @@ SEED=$2
 
 CFG=vit_b16_c2_ep50_batch32_16ctx
 SHOTS=16
+if [ "$DATASET" = "imagenet" ]; then
+    CFG=vit_b16_c2_ep40_batch128_16ctx
+else
+    CFG=vit_b16_c2_ep50_batch32_16ctx
+fi
 
-
-DIR=output/base2new/train_base/${DATASET}/shots_${SHOTS}/${TRAINER}/${CFG}/seed${SEED}
+DIR=/mnt/mlc1/zhangtao/output5/base2new23/train_base/shots_${SHOTS}/${TRAINER}/${DATASET}/seed${SEED}
 if [ -d "$DIR" ]; then
     echo "Results are available in ${DIR}. Resuming..."
     python train.py \

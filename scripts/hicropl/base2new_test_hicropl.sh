@@ -3,7 +3,7 @@
 #cd ../..
 
 # custom config
-DATA="/path/to/dataset/folder"
+DATA="/mnt/mlc1/liujunyuan/dataset/"
 TRAINER=HiCroPL
 
 DATASET=$1
@@ -19,9 +19,9 @@ LOADEP=5
 SUB=new
 
 
-COMMON_DIR=${DATASET}/shots_${SHOTS}/${TRAINER}/${CFG}/seed${SEED}
-MODEL_DIR=output/base2new/train_base/${COMMON_DIR}
-DIR=output/base2new/test_${SUB}/${COMMON_DIR}
+COMMON_DIR=shots_${SHOTS}/${TRAINER}/${DATASET}/seed${SEED}
+MODEL_DIR=/mnt/mlc1/zhangtao/output5/base2new23/train_base/${COMMON_DIR}
+DIR=/mnt/mlc1/zhangtao/output5/base2new23/test_${SUB}/${COMMON_DIR}
 if [ -d "$DIR" ]; then
     echo "Evaluating model"
     echo "Results are available in ${DIR}. Resuming..."

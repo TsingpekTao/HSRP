@@ -32,7 +32,7 @@ MODEL:
 
 TRAINER:
   HICROPL:
-    N_CTX: 16
+    N_CTX: 8
     CROSS_LAYER: 6
     CTX_INIT: "a photo of a"
     PREC: "fp16"
